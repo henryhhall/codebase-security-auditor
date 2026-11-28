@@ -1,200 +1,150 @@
 # WordPress Security & Defense Reference
 
-A comprehensive guide for identifying vulnerabilities and applying defensive engineering in WordPress themes, plugins, and core installations.
+Comprehensive guide for auditing WordPress themes, custom plugins,
+`mu-plugins`, and core configuration against modern WordPress threat patterns.
 
 ---
 
-## 1. Database Operations (`$wpdb`)
+## 1. Database Operations (`$wpdb`) & `%i` Identifiers
 
-Raw SQL queries are the primary vector for SQL injection in WordPress plugins and themes.
+Raw SQL concatenation remains a leading Critical vulnerability in custom
+plugins. Always use `$wpdb->prepare()` with typed placeholders:
+- `%d` — integers
+- `%f` — floats
+- `%s` — strings
+- `%i` — **table and column identifiers** (supported since WordPress 6.2)
 
-### A. Vulnerable Dynamic Queries
 ```php
-// VULNERABLE: Direct concatenation of user input into SQL
+// VULNERABLE: Concatenation and unescaped dynamic column
 $id = $_GET['id'];
-$result = $wpdb->get_results("SELECT * FROM {$wpdb->prefix}custom_table WHERE id = " . $id);
+$sort = $_GET['sort'];
+$wpdb->get_results("SELECT * FROM {$wpdb->prefix}leads WHERE id = " . $id . " ORDER BY " . $sort);
 
-// VULNERABLE: Interpolation without preparation
-$email = $_POST['email'];
-$user = $wpdb->get_row("SELECT * FROM {$wpdb->users} WHERE user_email = '$email'");
-```
-
-### B. Secure Implementation (`$wpdb->prepare`)
-Always pass parameterized placeholders to `$wpdb->prepare()`:
-- `%d` for integers
-- `%f` for floats
-- `%s` for strings
-
-```php
-// REMEDIATED: Secure parameterized query
-$id = isset($_GET['id']) ? absint($_GET['id']) : 0;
-$result = $wpdb->get_results(
-    $wpdb->prepare(
-        "SELECT * FROM {$wpdb->prefix}custom_table WHERE id = %d",
-        $id
-    )
-);
-
-$email = sanitize_email($_POST['email'] ?? '');
-$user = $wpdb->get_row(
-    $wpdb->prepare(
-        "SELECT * FROM {$wpdb->users} WHERE user_email = %s",
-        $email
-    )
-);
-```
-
-### C. Dynamic Table & Column Identifiers
-Placeholders like `%s` quote the value as a literal string (`'column_name'`), which creates SQL syntax errors if used for table or column identifiers.
-
-```php
-// SECURE: Strict allowlist mapping for table/column identifiers
+// REMEDIATED: Strict allowlist + %i identifier placeholder + %d value placeholder
 $allowed_columns = [
     'date'   => 'created_at',
     'title'  => 'post_title',
     'author' => 'post_author',
 ];
-$sort_by = $_GET['sort'] ?? 'date';
-$safe_column = $allowed_columns[$sort_by] ?? 'created_at';
+$sort_key    = sanitize_key($_GET['sort'] ?? 'date');
+$safe_column = $allowed_columns[$sort_key] ?? 'created_at';
+$safe_id     = absint($_GET['id'] ?? 0);
+$table       = $wpdb->prefix . 'leads';
 
-$sql = $wpdb->prepare(
-    "SELECT * FROM {$wpdb->prefix}custom_table ORDER BY {$safe_column} ASC LIMIT %d",
-    25
+$results = $wpdb->get_results(
+    $wpdb->prepare(
+        "SELECT * FROM %i WHERE id = %d ORDER BY %i ASC LIMIT %d",
+        $table,
+        $safe_id,
+        $safe_column,
+        25
+    )
 );
-$results = $wpdb->get_results($sql);
 ```
 
 ---
 
-## 2. Nonces & Authorization Controls
+## 2. Nonces, Capabilities & REST API Authorization
 
-Lack of nonce checks leads to Cross-Site Request Forgery (CSRF). Lack of capability checks allows Broken Access Control (BAC).
+Missing capability checks cause Broken Access Control (A01:2025); missing
+nonces cause CSRF. Audit **both** on every state-changing handler:
+- `wp_ajax_*` and `admin_post_*`: Require `check_ajax_referer()` /
+  `check_admin_referer()` **and** `current_user_can('<capability>')`.
+- `wp_ajax_nopriv_*`: Publicly callable by unauthenticated attackers! Confirm
+  it is genuinely intended to be public, enforce nonce/Turnstile/rate-limiting,
+  and never expose admin mutations via `nopriv`.
+- `register_rest_route()`: State-changing (`POST`, `PUT`, `PATCH`, `DELETE`)
+  endpoints must NEVER use `'permission_callback' => '__return_true'` unless
+  strictly public and protected with bot defense and rate limiting.
 
-### A. Admin Post & AJAX Endpoints
 ```php
-// VULNERABLE: Unauthenticated AJAX handler with no nonce or permission check
-add_action('wp_ajax_delete_record', 'my_vulnerable_delete');
-function my_vulnerable_delete() {
-    $record_id = absint($_POST['id']);
-    // Any logged in subscriber can delete records!
-    delete_my_record($record_id);
-    wp_send_json_success();
-}
-```
-
-### B. Remediated Pattern
-```php
-// REMEDIATED: Nonce verification + explicit capability check
+// REMEDIATED: AJAX handler with nonce + capability check
 add_action('wp_ajax_delete_record', 'my_secure_delete');
 function my_secure_delete() {
-    // 1. Verify CSRF Nonce
     check_ajax_referer('my_record_action_nonce', 'security');
 
-    // 2. Verify Capabilities
     if (!current_user_can('manage_options')) {
         wp_send_json_error(['message' => 'Forbidden'], 403);
-        wp_die();
     }
 
-    $record_id = isset($_POST['id']) ? absint($_POST['id']) : 0;
+    $record_id = absint($_POST['id'] ?? 0);
     delete_my_record($record_id);
-    wp_send_json_success(['message' => 'Record deleted']);
-}
-```
-
-### C. REST API Authorization
-Never rely on default public access for state-changing REST routes:
-```php
-register_rest_route('myplugin/v1', '/settings', [
-    'methods'  => 'POST',
-    'callback' => 'myplugin_save_settings',
-    'permission_callback' => function () {
-        return current_user_can('manage_options');
-    },
-]);
-```
-
----
-
-## 3. Output Escaping & Sanitization (XSS Defense)
-
-Outputting unescaped variables into HTML context leads to Stored or Reflected XSS.
-
-### Context-Specific Escaping Functions:
-- `esc_html()`: For standard HTML body text.
-- `esc_attr()`: For HTML attributes (`<input value="<?php echo esc_attr($val); ?>">`).
-- `esc_url()`: For links, redirects, and image sources (`href`, `src`).
-- `esc_js()`: For inline JavaScript strings.
-- `esc_textarea()`: For `<textarea>` element content.
-- `wp_kses_post()`: For allowing safe HTML subset (tags allowed in post content).
-
-```php
-// VULNERABLE: Direct echo into attribute
-<input type="text" name="user_name" value="<?php echo $_GET['user']; ?>" />
-
-// REMEDIATED:
-<input type="text" name="user_name" value="<?php echo esc_attr($_GET['user'] ?? ''); ?>" />
-```
-
----
-
-## 4. Bot Defense & Form Abuse Mitigation
-
-Forms without decoy honeypots or CAPTCHA tokens are flooded by spam and credential-stuffing bots.
-
-### A. Server-Side Decoy Honeypot
-```php
-// In Form Template: Decoy input hidden from sighted users
-<div style="position: absolute; left: -9999px; opacity: 0; pointer-events: none;" aria-hidden="true">
-    <label for="form_hp_note">Please leave blank</label>
-    <input type="text" name="form_hp_note" id="form_hp_note" tabindex="-1" autocomplete="off" value="" />
-</div>
-
-// In Form Handler:
-if (!empty($_POST['form_hp_note'])) {
-    // Bot detected: Silent discard or graceful abort
-    wp_die('Bot submission detected.', 'Spam Rejected', ['response' => 400]);
-}
-```
-
-### B. Google reCAPTCHA v3 / Cloudflare Turnstile Server Verification
-```php
-$token = $_POST['cf-turnstile-response'] ?? $_POST['g-recaptcha-response'] ?? '';
-if (empty($token)) {
-    wp_send_json_error(['message' => 'Security token missing.'], 400);
-}
-
-$response = wp_remote_post('https://challenges.cloudflare.com/turnstile/v0/siteverify', [
-    'body' => [
-        'secret'   => defined('TURNSTILE_SECRET_KEY') ? TURNSTILE_SECRET_KEY : get_option('my_turnstile_secret'),
-        'response' => sanitize_text_field($token),
-        'remoteip' => $_SERVER['REMOTE_ADDR'] ?? '',
-    ],
-    'timeout' => 10,
-]);
-
-if (is_wp_error($response)) {
-    wp_send_json_error(['message' => 'Failed verification service connection.'], 500);
-}
-
-$body = json_decode(wp_remote_retrieve_body($response), true);
-if (empty($body['success'])) {
-    wp_send_json_error(['message' => 'Failed bot verification challenge.'], 403);
+    wp_send_json_success(['message' => 'Deleted']);
 }
 ```
 
 ---
 
-## 5. WordPress Attack Surface Hardening
+## 3. PHP Object Injection, LFI & Arbitrary File Uploads
 
-### A. XML-RPC Disabling
-If XML-RPC is unused, disable it to prevent multicall brute-force amplification and pingback DDoS:
+These high-impact classes account for a large share of exploited WordPress
+plugin vulnerabilities:
+
+### A. PHP Object Injection (`unserialize()`)
+Never pass user-controlled or untrusted database/cookie data into bare
+`unserialize()`. Gadget chains in WordPress plugins escalate directly to RCE.
 ```php
-add_filter('xmlrpc_enabled', '__return_false');
+// VULNERABLE
+$prefs = unserialize($_COOKIE['user_prefs']);
+
+// REMEDIATED (Prefer JSON; if unserialize is unavoidable, disable classes)
+$prefs = json_decode(wp_unslash($_COOKIE['user_prefs'] ?? '{}'), true);
+// Or: $prefs = unserialize($raw, ['allowed_classes' => false]);
 ```
 
-### B. Security Plugin Inventory
-Audit `wp-content/plugins/` for at least one dedicated security and bot-mitigation plugin:
-- **WAF / Intrusion Detection:** Wordfence (`wordfence`), Solid Security (`better-wp-security`).
-- **Brute Force Defense:** Limit Login Attempts Reloaded (`limit-login-attempts-reloaded`).
-- **Spam & Anti-Bot Protection:** WP Armour (`wp-armour`), CleanTalk (`cleantalk-spam-protect`), Akismet (`akismet`).\n
+### B. Local File Inclusion (LFI) & Path Traversal
+Never pass `$_GET`/`$_POST` values into `include`, `require`, or
+`file_get_contents`:
+```php
+// VULNERABLE
+include plugin_dir_path(__FILE__) . 'templates/' . $_GET['tpl'] . '.php';
+
+// REMEDIATED: Static allowlist mapping
+$templates = [
+    'summary' => 'summary.php',
+    'detail'  => 'detail.php',
+];
+$key = sanitize_key($_GET['tpl'] ?? 'summary');
+if (isset($templates[$key])) {
+    include plugin_dir_path(__FILE__) . 'templates/' . $templates[$key];
+}
+```
+
+### C. File Uploads
+Use `wp_handle_upload()` with explicit `mimes` allowlists and
+`wp_check_filetype_and_ext()`, never raw `move_uploaded_file()` trusting
+`$_FILES['file']['type']`.
+
+---
+
+## 4. Output Escaping (XSS Defense)
+
+Escape late, at the exact point of output:
+- `esc_html()` — HTML body text
+- `esc_attr()` — HTML attributes
+- `esc_url()` — `href`, `src`, redirects
+- `esc_js()` — inline JS strings
+- `esc_textarea()` — `<textarea>` contents
+- `wp_kses_post()` — vetted rich HTML subset
+
+---
+
+## 5. `wp-config.php`, XML-RPC & Layered WAF Hardening
+
+1. **`wp-config.php` Checks:**
+   - `WP_DEBUG` set to `false` (or `WP_DEBUG_DISPLAY` set to `false`).
+   - `DISALLOW_FILE_EDIT` set to `true` (blocks wp-admin PHP editor RCE).
+   - Unique random cryptographic salts (never `put your unique phrase here`).
+   - `FORCE_SSL_ADMIN` set to `true`.
+2. **XML-RPC:** Disable when unused to block multicall brute force and pingback
+   SSRF/DDoS:
+   ```php
+   add_filter('xmlrpc_enabled', '__return_false');
+   ```
+3. **Obfuscated Malware Check:** Flag `eval(base64_decode(...))`,
+   `gzinflate`, or unauthorized drop-ins in `wp-content/mu-plugins/`.
+4. **Security Plugin Inventory:** Because newly disclosed WordPress plugin
+   vulnerabilities face automated mass exploitation within ~5 hours, confirm at
+   least one WAF / virtual-patching layer (`wordfence`, `patchstack`,
+   `better-wp-security`) plus bot protection (`cloudflare-turnstile`,
+   `wp-armour`, `cleantalk-spam-protect`, `akismet`).
